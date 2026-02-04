@@ -59,6 +59,24 @@ module Regex = struct
       | Star x -> go acc x in
     go [] r |> List.sort_uniq ~cmp:compare
 
+  let pp pp_char =
+    let rec atom fmt = function
+      | Lit a -> pp_char fmt a
+      | Choice [] -> Format.fprintf fmt "0"
+      | Choice xs -> Format.fprintf fmt "@[(%a)@]" pp_choice_list xs
+      | Seq [] -> Format.fprintf fmt "ε"
+      | Seq xs -> Format.fprintf fmt "@[(%a)@]" pp_seq_list xs
+      | Star x -> Format.fprintf fmt "%a*" atom x
+    and term fmt = function
+      | Lit a -> pp_char fmt a
+      | Choice [] -> Format.fprintf fmt "0"
+      | Choice xs -> Format.fprintf fmt "@[%a@]" pp_choice_list xs
+      | Seq [] -> Format.fprintf fmt "ε"
+      | Seq xs -> Format.fprintf fmt "@[%a@]" pp_seq_list xs
+      | Star x -> Format.fprintf fmt "%a*" atom x
+    and pp_choice_list fmt = Format.pp_print_list ~pp_sep:(fun out () -> Format.fprintf out " + ") term fmt
+    and pp_seq_list fmt = Format.pp_print_list atom fmt in
+    term
 end
 
 module type AbstractNFA = sig
@@ -127,6 +145,8 @@ module NFA = struct
   let start (nfa : 'a t) = nfa.start
   let trans (nfa : 'a t) q = List.concat_map ~f:(fun (pre,a,q') -> if q = pre then [(a,q')] else []) nfa.trans
   let final (nfa : 'a t) q = List.mem q ~set:nfa.final
+
+  let trans_rev (nfa: 'a t) q = List.concat_map ~f:(fun (q',a,post) -> if q = post then [(a,q')] else []) nfa.trans
 
   (* Assumes every state is both reachable and backwards reachable *)
   let to_regex (nfa : 'a t) : 'a Regex.t =
@@ -323,6 +343,59 @@ module Compare (Nfa : AbstractNFA) (Dfa : AbstractDFA) = struct
 
 end
 
+module RegexSimplify = struct
+  (* a couple basic rewrite rules *)
+  (* there could be lots more *)
+
+  open Regex
+
+  let subseteq (type a) (lhs : a Regex.t) (rhs : a Regex.t) : bool =
+    let nfa = NFA.of_regex lhs in
+    let dfa = DFA.of_regex rhs in
+    let module Cmp = Compare (NFA) (DFA) in
+    match Cmp.subseteq nfa dfa with
+    | Ok () -> true
+    | Error _ -> false
+
+  let simpl_choice =
+    let rec go acc = function
+      | [] -> None
+      | x::xs ->
+          let no_x = Regex.choice (acc @ xs) in
+          if subseteq x no_x then Some no_x else go (x::acc) xs in
+    function Choice xs -> go [] xs | _ -> None
+
+  let simpl_star = function
+    | Choice [Seq []; Seq [a; Star a']] when a = a' -> Some (Star a)
+    | Choice [Seq [a; Star a']; Seq []] when a = a' -> Some (Star a)
+    | _ -> None
+
+  let combine f g x =
+    match f x with Some x' -> Some x' | None -> g x
+
+  let rec simpl_deep x =
+    let rec simpl_list = function
+      | [] -> None
+      | x::xs ->
+          match simpl_deep x with
+          | Some x' -> Some (x'::xs)
+          | None -> match simpl_list xs with
+              | Some xs' -> Some (x::xs')
+              | None -> None in
+    let simpl_children = function
+      | Lit _ -> None
+      | Star x -> Option.map (fun x -> Star x) (simpl_deep x)
+      | Choice xs -> Option.map (fun xs -> choice xs) (simpl_list xs)
+      | Seq xs -> Option.map (fun xs -> seq xs) (simpl_list xs) in
+    combine simpl_choice (combine simpl_star simpl_children) x
+
+  let rec simpl x =
+    match simpl_deep x with
+    | Some x' -> simpl x'
+    | None -> x
+
+end
+
 module NondetSemigroup = struct
   (* weird nondeterministic semigroup thing *)
 
@@ -433,7 +506,7 @@ type symbolic = S_true | S_false | S_lit of Minisat.Lit.t
 class sat =
   object (self)
     val solver = Minisat.create ()
-    val mutable counter = 0
+    val mutable counter = 1
 
     method fresh_lit =
       let l = Minisat.Lit.make counter in
@@ -444,6 +517,7 @@ class sat =
     method solver = solver
     method solve = Minisat.solve solver
     method value l = Minisat.value solver l
+    method value_at_level_0 l = Minisat.value_at_level_0 solver l
     method add_clause l = Minisat.add_clause_l solver l
 
     method assert_ s = match s with
@@ -636,7 +710,8 @@ module Matching = struct
                 (cex_trace : a list)
                 (nfa : a extended NFA.t)
                 (semigroup : a Semigroup.t)
-                (soln : soln) : clause =
+                (soln : soln)
+                (overapprox : soln) : clause =
     (* there's a graph whose nodes are pairs (idx,q).
        enumerate all reachable (idx,q) pairs.
        then, enumerate all plausible edges from a reachable pair to an
@@ -649,6 +724,7 @@ module Matching = struct
     (* precompute non-epsilon variable transitions *)
     let cex_semigroup = Array.map ~f:(fun a -> List.assoc a semigroup.char) cex_trace in
     let var_trans = Hashtbl.create 10 in
+    let var_trans_rev_overapprox = Hashtbl.create 10 in
     let all_vars = all_vars_nfa nfa in
     for i = 0 to n - 1 do
       let s = ref None in
@@ -658,35 +734,65 @@ module Matching = struct
           | None -> cex_semigroup.(j-1) in
         List.iter all_vars ~f:(fun v ->
           if soln v (Some s') then
-            Hashtbl.add var_trans (v,i) j);
+            Hashtbl.add var_trans (v,i) j;
+          if overapprox v (Some s') then
+            Hashtbl.add var_trans_rev_overapprox (v,j) i);
         s := Some s'
       done
     done;
 
     (* all reachable (idx,q) pairs *)
-    let reachable = Hashtbl.create 10 in
-    let rec go i q =
-      if not (Hashtbl.mem reachable (i,q)) then begin
-        Hashtbl.add reachable (i,q) ();
-        List.iter (NFA.trans nfa q) ~f:(function
-          | (Lit a,q') when i <> n && a = cex_trace.(i) ->
-              go (i+1) q'
-          | (Var v,q') ->
-              if soln v None then go i q';
-              List.iter (Hashtbl.find_all var_trans (v,i)) ~f:(fun j -> go j q')
-          | _ -> ())
-      end in
-    go 0 nfa.start;
+    let reachable = Hashtbl.create 10 in begin
+      let rec go i q =
+        if not (Hashtbl.mem reachable (i,q)) then begin
+          Hashtbl.add reachable (i,q) ();
+          List.iter (NFA.trans nfa q) ~f:(function
+            | (Lit a,q') when i <> n && a = cex_trace.(i) ->
+                go (i+1) q'
+            | (Var v,q') ->
+                if soln v None then go i q';
+                List.iter (Hashtbl.find_all var_trans (v,i)) ~f:(fun j -> go j q')
+            | _ -> ())
+        end in
+      go 0 nfa.start
+    end;
+
+    (* all plausibly-backwards-reachable (idk,q) pairs
+     * this is an overapproximation of the set of backwards-reachable nodes
+     *)
+    let reachable_rev = Hashtbl.create 10 in begin
+      let rec go i q =
+        if not (Hashtbl.mem reachable_rev (i,q)) then begin
+          Hashtbl.add reachable_rev (i,q) ();
+          List.iter (NFA.trans_rev nfa q) ~f:(function
+            | (Lit a,q') when i <> 0 && a = cex_trace.(i-1) ->
+                go (i-1) q'
+            | (Var v,q') ->
+                if overapprox v None then go i q';
+                List.iter (Hashtbl.find_all var_trans_rev_overapprox (v,i)) ~f:(fun j -> go j q')
+            | _ -> ())
+        end in
+      List.iter ~f:(go n) nfa.final
+    end;
 
     (* sanity check: this is actually a counterexample *)
     List.iter nfa.final ~f:(fun q ->
       assert (not (Hashtbl.mem reachable (n,q))));
 
-    (* enumerate all edges reachable -X-> unreachable.
-       because (reachable,unreachable) is a cut, one of these edges needs to be added
+    (* enumerate all edges reachable -X-> plausibly backwards reachable.
+       one of these edges needs to be added.
        this is maybe a very big clause. is there a reasonable way to shrink it?
      *)
-    failwith "TODO"
+    let rec sum_from i j =
+      if i + 1 = j then cex_semigroup.(i)
+      else semigroup.compose cex_semigroup.(i) (sum_from (i+1) j) in
+    List.sort_uniq ~cmp:compare @@
+    let* ((i,q),()) = List.of_seq (Hashtbl.to_seq reachable) in
+    let* (a,q') = NFA.trans nfa q in
+    match a with Lit _ -> [] | Var v ->
+    let* j = Hashtbl.find_all var_trans (v,i) in
+    let* () = guard (Hashtbl.mem reachable_rev (j,q')) in
+    [(v, if i = j then None else Some (sum_from i j))]
 
   (* check the upper bound for a potential solution.
      returns either Ok() or Error(clause).
@@ -709,26 +815,29 @@ module Matching = struct
   let check_lower_bound (nfa : 'a extended NFA.t)
                         (semigroup : 'a Semigroup.t)
                         (soln : soln)
-                        (lower_bound : 'a NFA.t) : (unit, clause list) result =
+                        (overapprox : soln)
+                        (lower_bound : 'a NFA.t) : (unit, clause) result =
     let open ExtendedNFA in
     let enfa = { nfa; semigroup; soln } in
     let module Cmp = Compare (NFA) (Powerset (ExtendedNFA)) in
     match Cmp.subseteq lower_bound enfa with
     | Ok () -> Ok ()
-    | Error _cex_trace -> failwith "TODO"
+    | Error cex_trace ->
+        Error (add_trace cex_trace nfa semigroup soln overapprox)
 
   let solve (lower : 'a Regex.t)
             (sketch : 'a extended Regex.t)
-            (upper : 'a Regex.t) : ('a Semigroup.t * soln, unit) result =
+            (upper : 'a Regex.t) : ((var * 'a Regex.t) list, unit) result =
     let semigroup = Semigroup.of_regex upper in
     let lower = NFA.of_regex lower in
     let upper = DFA.of_regex upper in
     let nfa = NFA.of_regex sketch in
+    let all_vars = all_vars sketch in
 
     (* initialize solver and vars *)
     let solver = new sat in
     let var_table = Hashtbl.create 10 in
-    List.iter (all_vars sketch) ~f:(fun v ->
+    List.iter all_vars ~f:(fun v ->
       for s = 0 to semigroup.size - 1 do
         Hashtbl.add var_table (v, Some s) solver#fresh_lit
       done;
@@ -736,28 +845,50 @@ module Matching = struct
     let to_lit v s = Hashtbl.find var_table (v,s) in
     let to_neg_lit v s = Minisat.Lit.neg (to_lit v s) in
 
+    (* find solution *)
     let rec loop () =
       solver#solve;
       let soln v s =
         let l = Hashtbl.find var_table (v,s) in
         solver#value l <> Minisat.V_false in
+      let overapprox v s =
+        let l = Hashtbl.find var_table (v,s) in
+        solver#value_at_level_0 l <> Minisat.V_false in
       match check_upper_bound nfa semigroup soln upper with
       | Error clause ->
           solver#add_clause (List.map ~f:(fun (v,s) -> to_neg_lit v s) clause);
           loop ()
       | Ok () ->
-          match check_lower_bound nfa semigroup soln lower with
-          | Error _clauses -> failwith "add the clauses"
-          | Ok () -> Ok (semigroup, soln) in
+          match check_lower_bound nfa semigroup soln overapprox lower with
+          | Error clause ->
+              solver#add_clause (List.map ~f:(fun (v,s) -> to_lit v s) clause);
+              loop ()
+          | Ok () -> soln in
 
-    try loop () with Minisat.Unsat -> Error ()
+    (* turn it into regexes *)
+    try
+      let soln = loop () in
+      Format.printf "Found solution!\n";
+      Ok (List.map all_vars ~f:(fun v ->
+        let rec loop acc i =
+          if i = semigroup.size then acc else
+          if soln v (Some i) then loop (i::acc) (i+1) else loop acc (i+1) in
+        let final' = loop [] 0 in
+        let semigroup' = { semigroup with final = final'; nullable = soln v None } in
+        let regex = RegexSimplify.simpl @@ Semigroup.to_regex semigroup' in
+        Format.printf "  %s = %a\n" v (Regex.pp Format.pp_print_char) regex;
+        (v, regex)))
+    with Minisat.Unsat ->
+      Format.printf "No solution!\n";
+      Error ()
 
   (* TODO:
     0. [.] Make sure this works actually
     1. [x] Check lower bound, generating counterexample
     2. [x] Import minisat and set up SAT solver loop
-    3. [ ] Encode counterexample parsing in SAT
-    4. [.] Convert solution to a regex
+    3. [x] Encode counterexample parsing in SAT
+    4. [x] Convert solution to a regex
+    5. [ ] Actually make sure it works actually
    *)
 
 end
