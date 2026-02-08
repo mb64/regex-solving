@@ -42,6 +42,8 @@ module Regex = struct
     | Seq xs -> Seq (List.map ~f:(subst f) xs)
     | Star x -> Star (subst f x)
 
+  let of_list xs = seq (List.map ~f:(fun a -> Lit a) xs)
+
   let rec nullable = function
     | Lit _ -> false
     | Choice xs -> List.exists ~f:nullable xs
@@ -562,6 +564,10 @@ module Matching = struct
   type var = string
   type 'a extended = Lit of 'a | Var of string
 
+  let pp_extended pp_char fmt = function
+    | Lit a -> pp_char fmt a
+    | Var v -> Format.fprintf fmt "%s" v
+
   let subst f = Regex.subst (function Lit l -> l | Var v -> f v)
 
   (* Goal:
@@ -570,7 +576,7 @@ module Matching = struct
       lower : 'a Regex.t
       upper : 'a Regex.t
     Find:
-      sol : var -> 'a
+      sol : var -> 'a Regex.t
     such that 
       lower <= subst sol r <= upper
   *)
@@ -701,10 +707,12 @@ module Matching = struct
     let assert_nonempty = function
       | [] -> failwith "Not actually a cex trace!"
       | x :: _ -> x in
-    List.fold_left ~f:stepm ~init cex_trace
-      |> Map.bindings
-      |> List.concat_map ~f:(fun (s, acc) -> match s with Pure q when List.mem q ~set:nfa.final -> [acc] | _ -> [])
-      |> assert_nonempty
+    assert_nonempty @@
+    let* (s, acc) = List.fold_left ~f:stepm ~init cex_trace |> Map.bindings in
+    let* q = match s with Pure q -> [q] | Prefixed _ -> [] in
+    let* (q, acc) = closure acc q in
+    let* () = guard (List.mem q ~set:nfa.final) in
+    [acc]
 
   let add_trace (type a)
                 (cex_trace : a list)
@@ -825,9 +833,10 @@ module Matching = struct
     | Error cex_trace ->
         Error (add_trace cex_trace nfa semigroup soln overapprox)
 
-  let solve (lower : 'a Regex.t)
+  let solve_inner
+            (lower : 'a Regex.t)
             (sketch : 'a extended Regex.t)
-            (upper : 'a Regex.t) : ((var * 'a Regex.t) list, unit) result =
+            (upper : 'a Regex.t) : ((var * 'a Semigroup.t) list, unit) result =
     let semigroup = Semigroup.of_regex upper in
     let lower = NFA.of_regex lower in
     let upper = DFA.of_regex upper in
@@ -865,22 +874,36 @@ module Matching = struct
               loop ()
           | Ok () -> soln in
 
-    (* turn it into regexes *)
+    (* turn it into semigroups *)
     try
       let soln = loop () in
-      Format.printf "Found solution!\n";
       Ok (List.map all_vars ~f:(fun v ->
         let rec loop acc i =
           if i = semigroup.size then acc else
           if soln v (Some i) then loop (i::acc) (i+1) else loop acc (i+1) in
-        let final' = loop [] 0 in
-        let semigroup' = { semigroup with final = final'; nullable = soln v None } in
-        let regex = RegexSimplify.simpl @@ Semigroup.to_regex semigroup' in
-        Format.printf "  %s = %a\n" v (Regex.pp Format.pp_print_char) regex;
-        (v, regex)))
-    with Minisat.Unsat ->
-      Format.printf "No solution!\n";
-      Error ()
+        let final = loop [] 0 in
+        let nullable = soln v None in
+        (v, { semigroup with final; nullable })))
+    with Minisat.Unsat -> Error ()
+
+  let solve s r s' =
+    Format.set_margin Format.pp_infinity;
+    Format.set_max_indent (Format.get_margin () - 10);
+    Format.printf "Solving %a ≤ %a ≤ %a ...\n"
+      (Regex.pp Format.pp_print_char) s
+      (Regex.pp (pp_extended Format.pp_print_char)) r
+      (Regex.pp Format.pp_print_char) s';
+    match solve_inner s r s' with
+    | Error () ->
+        Format.printf "No solution!\n"; Error ()
+    | Ok soln ->
+        Format.printf "Found solution:\n";
+        Ok(List.map soln ~f:(fun (v,semigroup) ->
+          let regex = RegexSimplify.simpl @@ Semigroup.to_regex semigroup in
+          Format.printf "  %s = %a\n" v (Regex.pp Format.pp_print_char) regex;
+          (v, regex)))
+
+  let solve_eq r s = solve s r s
 
   (* TODO:
     0. [.] Make sure this works actually
@@ -888,8 +911,26 @@ module Matching = struct
     2. [x] Import minisat and set up SAT solver loop
     3. [x] Encode counterexample parsing in SAT
     4. [x] Convert solution to a regex
-    5. [ ] Actually make sure it works actually
+    5. [ ] DFA minimization
    *)
 
+  (* for convenience *)
+  module Sym = struct
+    let lit a = Regex.Lit (Lit a)
+    let var v = Regex.Lit (Var v)
+    let a = lit 'a'
+    let b = lit 'b'
+    let x = var "X"
+    let y = var "Y"
+    include Regex
+  end
+
+  module Const = struct
+    let lit a = Regex.Lit a
+    let a = lit 'a'
+    let b = lit 'b'
+    include Regex
+  end
 end
+
 
